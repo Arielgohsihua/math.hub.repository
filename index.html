@@ -30,4 +30,16 @@ const bankBefore=$('bank').onclick;$('bank').onclick=()=>{bankBefore();let entri
 document.body.classList.add('ready');
 
 const solutionLibrary={}; document.querySelectorAll('#staticLibrary > details').forEach((ch,i)=>{solutionLibrary[['1.1','1.2','2.1'][i]]=Array.from(ch.querySelectorAll('figure')).map(f=>({caption:f.querySelector('figcaption').textContent,worked:f.querySelector('.worked')}))});const solutionPanel=document.createElement('section');solutionPanel.id='solutionPanel';document.querySelector('main').prepend(solutionPanel);const priorShow=show;show=function(){priorShow();solutionPanel.replaceChildren();let item=solutionLibrary[chapters[chapter].id]?.[page];if(item){let h=document.createElement('p');h.className='answerLine';h.textContent=item.caption;solutionPanel.append(h,item.worked.cloneNode(true));}};
+
+$('undo').title='Undo stroke (Ctrl+Z)';
+$('redo').title='Redo stroke (Ctrl+Shift+Z or Ctrl+Y)';
+document.addEventListener('keydown', e => {
+  if (e.defaultPrevented || e.isComposing || e.altKey || !(e.ctrlKey || e.metaKey)) return;
+  if (e.target.isContentEditable || e.target.closest('input, textarea, select, [role="textbox"]')) return;
+  if (document.body.classList.contains('library') || current || !data[page]) return;
+  const key = e.key.toLowerCase();
+  if (key !== 'z' && !(key === 'y' && !e.shiftKey)) return;
+  e.preventDefault();
+  $(key === 'y' || e.shiftKey ? 'redo' : 'undo').click();
+});
 </script></body></html>
