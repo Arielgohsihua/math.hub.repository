@@ -162,6 +162,19 @@
     if(info.archived||info.disabled||!info.default_branch)throw Error('Choose an active repository initialized with a README.');
     branch=info.default_branch;
   }
+  // Read one original worked-solution crop on demand, using the existing private connection.
+  window.mathHubGetWorkedSolution=async(chapter,question)=>{
+    const counts={'11':14,'12':27,'21':32};
+    if(!Object.hasOwn(counts,chapter)||!Number.isInteger(question)||question<1||question>counts[chapter])throw Error('No worked solution is available for this question.');
+    if(!token||repo.toLowerCase()!=='arielgohsihua/math-hub-private-sync')throw Error('Connect Math Hub to your private cloud storage to view Ric’s solutions.');
+    const ticket=generation;
+    const response=await request(path()+'/contents/solutions/'+chapter+'-'+question+'.jpg?ref=main');
+    if(ticket!==generation||!token)throw Error('Cloud sync connection changed.');
+    if(!response.ok)throw Error('The private worked solution could not be retrieved.');
+    const meta=await response.json();
+    if(meta.type!=='file'||meta.encoding!=='base64'||!meta.content||meta.size>1000000)throw Error('Unexpected worked solution file.');
+    return new Blob([fromBase64(meta.content)],{type:'image/jpeg'});
+  };
   async function fetchCloud(){
     const url=path()+'/contents/'+FILE+'?ref='+encodeURIComponent(branch);
     const response=await request(url,{etag:cache?.etag});
