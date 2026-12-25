@@ -169,6 +169,7 @@
     if(response.status===404){cache={payload:empty(),sha:null,etag:null,bytes:0};return cache;}
     if(!response.ok)throw Error('Could not read cloud backup.');
     const meta=await response.json();if(meta.type!=='file'||!meta.sha||meta.size>MAX_BYTES)throw Error('Unexpected or oversized cloud backup file.');
+    if(cache?.sha===meta.sha){cache.etag=response.headers.get('etag');return cache;}
     let bytes;
     if(meta.encoding==='base64'&&meta.content)bytes=fromBase64(meta.content);
     else {const raw=await request(url,{accept:'application/vnd.github.raw+json'});if(!raw.ok)throw Error('Cloud backup could not be downloaded.');bytes=new Uint8Array(await raw.arrayBuffer());}
@@ -183,22 +184,31 @@
   }
   const loadBaseline=()=>{try{return JSON.parse(safeRead(localStorage,SEEN+repo))||{};}catch{return {};}};
   const saveBaseline=b=>safeWrite(localStorage,SEEN+repo,JSON.stringify(b));
-  function readLocal(){return new Promise((resolve,reject)=>{try{const tx=db.transaction('state'),r=tx.objectStore('state').get('workbook');r.onsuccess=()=>resolve(r.result||{archive:[],custom:[],drafts:{}});r.onerror=()=>reject(Error('Device storage could not be read.'));}catch{reject(Error('Device storage is not ready. Reload and try again.'));}});}
+  let localPackedCache=null;
+  const localSignature=state=>JSON.stringify({archive:state.archive||[],custom:state.custom||[]});
+  function readRevision(){return new Promise((resolve,reject)=>{try{const tx=db.transaction('state'),r=tx.objectStore('state').get(WORKBOOK_REV);r.onsuccess=()=>resolve(r.result||null);r.onerror=()=>reject(Error('Device storage could not be read.'));}catch{reject(Error('Device storage is not ready. Reload and try again.'));}});}
+  async function readLocal(){
+    const rev=await readRevision();
+    if(rev&&localPackedCache?.revision===rev)return localPackedCache;
+    const {state,revision}=await new Promise((resolve,reject)=>{const tx=db.transaction('state'),os=tx.objectStore('state'),w=os.get('workbook'),v=os.get(WORKBOOK_REV);tx.oncomplete=()=>resolve({state:w.result||{archive:[],custom:[],drafts:{}},revision:v.result||null});tx.onabort=()=>reject(Error('Device storage could not be read.'));});
+    const out={revision,payload:await pack(state),before:localSignature(state)};
+    if(revision)localPackedCache=out;
+    return out;
+  }
   function canApply(){return document.body.classList.contains('library')&&!document.body.classList.contains('bankView');}
   async function applyCloud(initial,payload){
+    if(!canApply())return false;
     const decoded=payload.records.map(r=>unpackImages(r.attempt,payload.assets)),sheets=payload.sheets.map(s=>unpackImages(s,payload.assets));
-    // Reuse the workbook's existing, strict transfer validator before touching local storage.
     const planned=planTransfer({version:2,archive:decoded,custom:sheets},[],chapters);
     const nextArchive=planned.added.sort((a,b)=>Date.parse(a.date)-Date.parse(b.date)),extras=planned.extras;
-    const nextCustom=[...(initial.custom||[]),...extras];
-    const before=JSON.stringify({archive:initial.archive||[],custom:initial.custom||[]});
-    if(!canApply())return false;
     return new Promise((resolve,reject)=>{
-      let skipped=false;const tx=db.transaction('state','readwrite'),os=tx.objectStore('state'),r=os.get('workbook');
-      r.onsuccess=()=>{
-        const current=r.result||{archive:[],custom:[],drafts:{}};
-        if(!canApply()||before!==JSON.stringify({archive:current.archive||[],custom:current.custom||[]})){skipped=true;return;}
-        os.put({archive:nextArchive,custom:nextCustom,drafts:current.drafts||{}},'workbook');
+      let skipped=false,nextCustom;const tx=db.transaction('state','readwrite'),os=tx.objectStore('state'),r=os.get('workbook'),v=os.get(WORKBOOK_REV);
+      v.onsuccess=()=>{
+        const stored=r.result||{archive:[],custom:[],drafts:{}};
+        if(!canApply()||initial.revision!==(v.result||null)||initial.before!==localSignature(stored)){skipped=true;localPackedCache=null;return;}
+        nextCustom=[...(stored.custom||[]),...extras];
+        // Cloud only updates saved attempts; the live working drafts are separate and untouched.
+        putWorkbook(os,{archive:nextArchive,custom:nextCustom,drafts:stored.drafts||{}},false);
       };
       tx.onabort=()=>reject(Error('Unable to save imported attempts on this device. The cloud copy is intact.'));
       tx.oncomplete=()=>{if(skipped){resolve(false);return;}archive=nextArchive;custom=nextCustom;chapters.push(...extras);if(canApply())menu();resolve(true);};
@@ -209,19 +219,22 @@
     if(!token||!repo)return;
     if(busy){syncAgain=true;return;}
     if(!db){schedule(2000);return;}
+    if(current||Date.now()-lastInkAt<2500){schedule(5000);return;}
     busy=true;const ticket=generation;status('Syncing saved attempts…');
     try{
       await verifyRepo();
       for(let attempt=0;attempt<3;attempt++){
         if(ticket!==generation)return;
-        const initial=await readLocal(),local=await pack(initial),remote=await fetchCloud(),base=loadBaseline();
-        const merged=await merge(local,remote.payload,base);
+        const initial=await readLocal(),local=initial.payload,remote=await fetchCloud(),base=loadBaseline();
+        if(current||Date.now()-lastInkAt<2500){schedule(5000);return;}
+        const localSig=signature(local),remoteSig=signature(remote.payload);
+        const merged=localSig===remoteSig?local:await merge(local,remote.payload,base),mergedSig=merged===local?localSig:signature(merged);
         if(ticket!==generation)return;
         let final=remote;
-        if(!remote.sha||signature(merged)!==signature(remote.payload)) {final=await upload(merged,remote);if(!final)continue;}
+        if(!remote.sha||mergedSig!==remoteSig) {final=await upload(merged,remote);if(!final)continue;}
         if(ticket!==generation)return;
         let applied=true;
-        if(signature(merged)!==signature(local))applied=await applyCloud(initial,merged);
+        if(mergedSig!==localSig)applied=await applyCloud(initial,merged);
         if(ticket!==generation)return;
         if(applied){saveBaseline(baselineMap(merged));status('Synced '+questionCount(merged)+' distinct worked question(s) · '+merged.records.length+' saved attempt(s) · '+sizeText(final.bytes)+' · '+new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})+(remembered?' · This laptop remembered.':''));}
         else {const common={...base},cloud=baselineMap(merged);for(const r of local.records)if(cloud[r.attempt.id]===r.hash)common[r.attempt.id]=r.hash;saveBaseline(common);status('Cloud backup saved. Return to the menu to receive attempts from your other device.');schedule(15000);}
